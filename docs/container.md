@@ -2,7 +2,7 @@
 
 ## 概述
 
-仓库提供了用于本地构建和发布的容器文件，包括根目录下的 [Dockerfile](../Dockerfile) 与 [compose.yaml](../compose.yaml)。容器镜像的目标是产出一个包含 `caddy-anytls` 模块的自定义 `caddy` 可执行文件，并以标准 Caddy 运行镜像作为最终运行环境。
+仓库提供了用于本地构建和发布的容器文件，包括根目录下的 [Dockerfile](../Dockerfile) 与 [compose.yaml](../compose.yaml)。镜像只包含 Caddy 和 `caddy-anytls`，并以标准 Caddy 运行镜像作为最终运行环境。
 
 ## 本地构建
 
@@ -12,10 +12,10 @@
 docker build -t caddy-anytls:local .
 ```
 
-当前镜像构建流程分为两个阶段：
+当前镜像构建流程包括：
 
 - 构建阶段基于 [Dockerfile](../Dockerfile) 中的 `caddy:<version>-builder`
-- 通过 `xcaddy` 将当前仓库模块编译进 `caddy`
+- 构建阶段通过 `xcaddy` 将当前仓库模块编译进 `caddy`
 - 运行阶段基于 [Dockerfile](../Dockerfile) 中的 `caddy:<version>`
 - Caddy 镜像版本应与 [go.mod](../go.mod) 中的 `github.com/caddyserver/caddy/v2` 保持一致，CI 会校验这一点
 
@@ -23,7 +23,7 @@ docker build -t caddy-anytls:local .
 
 仓库已提供最小可运行配置：
 
-- [Caddyfile](../Caddyfile)
+- [config/Caddyfile](../config/Caddyfile)
 - [compose.yaml](../compose.yaml)
 
 使用前应至少完成以下修改：
@@ -31,9 +31,9 @@ docker build -t caddy-anytls:local .
 - 将示例域名替换为实际部署域名
 - 为 AnyTLS 用户设置强密码
 
-如需调整超时、并发、回落或私网目标策略，可参考 [examples.md](examples.md) 与 [README.md](../README.md)。
+如需调整超时、并发、回落或出站选择，可参考 [examples.md](examples.md) 与 [README.md](../README.md)。
 
-默认 [Caddyfile](../Caddyfile) 关闭 `log_node_info`，避免节点密码进入常规日志。只有在日志访问权限可控且确实需要输出节点 URI 时才临时开启；输出的 `uri` 字段包含完整密码。
+默认 [config/Caddyfile](../config/Caddyfile) 关闭 `log_node_info`，避免节点密码进入常规日志。只有在日志访问权限可控且确实需要输出节点 URI 时才临时开启；输出的 `uri` 字段包含完整密码。
 
 ## Docker Compose
 
@@ -45,11 +45,10 @@ docker compose up -d --build
 
 默认 Compose 配置会挂载以下内容：
 
-- `./Caddyfile:/etc/caddy/Caddyfile:ro`
+- `./config:/etc/caddy:ro`
 - `caddy_data:/data`
-- `caddy_config:/config`
 
-其中 `/data` 与 `/config` 分别用于持久化 Caddy 数据和运行配置。
+其中 `./config` 是宿主机上手动维护的配置目录，`caddy_data` 用于持久化证书和私钥等 Caddy 数据。
 
 ## 自动发布
 
@@ -69,10 +68,11 @@ docker compose up -d --build
 
 工作流的发布策略如下：
 
-- Pull Request 与 `main` push 只执行轻量代码检查，不构建或推送镜像
+- Pull Request 执行代码检查，并构建一次 amd64 smoke 镜像，验证模块注册与 Caddyfile 适配；不会推送镜像
+- `main` push 只执行轻量代码检查
 - 定时运行会执行完整检查，并且仅在 Docker 或 Go 输入有变化时推送 `main` 镜像
 - 手动触发会执行完整检查并推送镜像
-- `v*` tag 会执行完整检查、推送版本镜像，并更新 `latest`
+- `v*` tag 会执行完整检查、推送版本镜像并更新 `latest`
 - 发布目标架构为 `linux/amd64` 和 `linux/arm64`
 - 使用 GitHub Actions 缓存加速 `buildx` 构建
 
@@ -90,11 +90,7 @@ ghcr.io/<owner>/<repo>
 ghcr.io/evaneonf/caddy-anytls
 ```
 
-当前标签策略如下：
-
-- 分支推送生成对应分支名标签，例如 `main`
-- 默认分支额外生成 `latest`
-- Git tag 推送生成同名镜像标签，例如 `v0.1.0`
+当前标签策略为：分支和定时发布使用 `main`，Git tag 发布使用 `vX.Y.Z`，正式版本同时更新滚动标签 `latest`。
 
 ## 发布前提
 

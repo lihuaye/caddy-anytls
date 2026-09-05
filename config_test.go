@@ -1,9 +1,10 @@
 package anytls
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"slices"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,49 @@ import (
 	_ "github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"go.uber.org/zap"
 )
+
+func TestCaddyfileExamplesAreFormatted(t *testing.T) {
+	for _, path := range []string{"config/Caddyfile"} {
+		input, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("os.ReadFile(%q) error = %v", path, err)
+		}
+		if formatted := caddyfile.Format(input); !bytes.Equal(input, formatted) {
+			t.Errorf("%s is not formatted; run caddy fmt --overwrite %s", path, path)
+		}
+	}
+
+	for _, path := range []string{"README.md", "docs/examples.md"} {
+		input, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("os.ReadFile(%q) error = %v", path, err)
+		}
+
+		var block strings.Builder
+		inCaddyfile := false
+		blockLine := 0
+		for lineNumber, line := range strings.SplitAfter(string(input), "\n") {
+			marker := strings.TrimSpace(line)
+			switch {
+			case !inCaddyfile && marker == "```caddyfile":
+				inCaddyfile = true
+				blockLine = lineNumber + 2
+			case inCaddyfile && marker == "```":
+				contents := []byte(block.String())
+				if formatted := caddyfile.Format(contents); !bytes.Equal(contents, formatted) {
+					t.Errorf("%s:%d Caddyfile example is not formatted", path, blockLine)
+				}
+				block.Reset()
+				inCaddyfile = false
+			case inCaddyfile:
+				block.WriteString(line)
+			}
+		}
+		if inCaddyfile {
+			t.Errorf("%s:%d has an unterminated Caddyfile block", path, blockLine)
+		}
+	}
+}
 
 func TestUnmarshalCaddyfile(t *testing.T) {
 	dispenser := caddyfile.NewTestDispenser(`
@@ -26,13 +70,6 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 		max_streams_per_session 48
 		max_concurrent_streams 512
 		fallback true
-		allow_private_targets false
-		allow_cidr 10.0.0.0/8
-		deny_cidr 127.0.0.0/8
-		allow_port 443 8443
-		deny_port 25
-		allow_domain example.com .example.org
-		deny_domain blocked.example
 		log_node_info true
 		node_host example.com alt.example.com
 		node_port 8443
@@ -71,27 +108,6 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 	if !wrapper.Fallback {
 		t.Fatal("Fallback = false, want true")
 	}
-	if wrapper.AllowPrivateTargets {
-		t.Fatal("AllowPrivateTargets = true, want false")
-	}
-	if strings.Join(wrapper.AllowCIDRs, ",") != "10.0.0.0/8" {
-		t.Fatalf("AllowCIDRs = %v, want 10.0.0.0/8", wrapper.AllowCIDRs)
-	}
-	if strings.Join(wrapper.DenyCIDRs, ",") != "127.0.0.0/8" {
-		t.Fatalf("DenyCIDRs = %v, want 127.0.0.0/8", wrapper.DenyCIDRs)
-	}
-	if !slices.Equal(wrapper.AllowPorts, []uint16{443, 8443}) {
-		t.Fatalf("AllowPorts = %v, want [443 8443]", wrapper.AllowPorts)
-	}
-	if !slices.Equal(wrapper.DenyPorts, []uint16{25}) {
-		t.Fatalf("DenyPorts = %v, want [25]", wrapper.DenyPorts)
-	}
-	if strings.Join(wrapper.AllowDomains, ",") != "example.com,.example.org" {
-		t.Fatalf("AllowDomains = %v, want example.com and .example.org", wrapper.AllowDomains)
-	}
-	if strings.Join(wrapper.DenyDomains, ",") != "blocked.example" {
-		t.Fatalf("DenyDomains = %v, want blocked.example", wrapper.DenyDomains)
-	}
 	if !wrapper.LogNodeInfo {
 		t.Fatal("LogNodeInfo = false, want true")
 	}
@@ -109,6 +125,13 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 	}
 	if len(wrapper.Users) != 1 || wrapper.Users[0].Name != "alice" || wrapper.Users[0].Password != "secret" || !wrapper.Users[0].Enabled {
 		t.Fatalf("Users = %#v, want one enabled user", wrapper.Users)
+	}
+}
+
+func TestUnmarshalCaddyfileRejectsExtraScalarArguments(t *testing.T) {
+	var wrapper ListenerWrapper
+	if err := wrapper.UnmarshalCaddyfile(caddyfile.NewTestDispenser("anytls {\nprobe_timeout 2s extra\n}")); err == nil {
+		t.Fatal("UnmarshalCaddyfile() accepted an extra scalar argument")
 	}
 }
 
@@ -150,7 +173,7 @@ func TestUnmarshalJSONDefaults(t *testing.T) {
 		},
 		{
 			name:         "explicit false values are preserved",
-			input:        `{"fallback":false,"allow_cidrs":["10.0.0.0/8"],"deny_cidrs":["127.0.0.0/8"],"allow_ports":[443],"deny_ports":[25],"allow_domains":["example.com"],"deny_domains":["blocked.example"],"users":[{"name":"alice","password":"secret","enabled":false}]}`,
+			input:        `{"fallback":false,"users":[{"name":"alice","password":"secret","enabled":false}]}`,
 			wantFallback: false,
 			wantEnabled:  false,
 		},
@@ -171,18 +194,57 @@ func TestUnmarshalJSONDefaults(t *testing.T) {
 			if wrapper.Users[0].Enabled != tt.wantEnabled {
 				t.Fatalf("Users[0].Enabled = %v, want %v", wrapper.Users[0].Enabled, tt.wantEnabled)
 			}
-			if tt.name == "explicit false values are preserved" {
-				if strings.Join(wrapper.AllowCIDRs, ",") != "10.0.0.0/8" || strings.Join(wrapper.DenyCIDRs, ",") != "127.0.0.0/8" {
-					t.Fatalf("cidr policies were not decoded: allow=%v deny=%v", wrapper.AllowCIDRs, wrapper.DenyCIDRs)
-				}
-				if !slices.Equal(wrapper.AllowPorts, []uint16{443}) || !slices.Equal(wrapper.DenyPorts, []uint16{25}) {
-					t.Fatalf("port policies were not decoded: allow=%v deny=%v", wrapper.AllowPorts, wrapper.DenyPorts)
-				}
-				if strings.Join(wrapper.AllowDomains, ",") != "example.com" || strings.Join(wrapper.DenyDomains, ",") != "blocked.example" {
-					t.Fatalf("domain policies were not decoded: allow=%v deny=%v", wrapper.AllowDomains, wrapper.DenyDomains)
-				}
+		})
+	}
+}
+
+func TestUnmarshalJSONRejectsNullBooleans(t *testing.T) {
+	for name, input := range map[string]string{
+		"fallback": `{"fallback":null,"users":[{"name":"alice","password":"secret"}]}`,
+		"enabled":  `{"users":[{"name":"alice","password":"secret","enabled":null}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var wrapper ListenerWrapper
+			err := json.Unmarshal([]byte(input), &wrapper)
+			if err == nil || !strings.Contains(err.Error(), `field "`+name+`" must not be null`) {
+				t.Fatalf("json.Unmarshal() error = %v, want explicit null rejection", err)
 			}
 		})
+	}
+}
+
+func TestUnmarshalJSONRejectsUnknownFields(t *testing.T) {
+	for name, test := range map[string]struct {
+		input string
+		field string
+	}{
+		"listener wrapper": {
+			input: `{"users":[{"name":"alice","password":"secret"}],"default_outbond":"proxy"}`,
+			field: "default_outbond",
+		},
+		"user": {
+			input: `{"users":[{"name":"alice","password":"secret","outbond":"proxy"}]}`,
+			field: "outbond",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var wrapper ListenerWrapper
+			err := json.Unmarshal([]byte(test.input), &wrapper)
+			if err == nil || !strings.Contains(err.Error(), `unknown field "`+test.field+`"`) {
+				t.Fatalf("json.Unmarshal() error = %v, want unknown field %q rejection", err, test.field)
+			}
+		})
+	}
+}
+
+func TestUnmarshalJSONRejectsUnnamedOutbound(t *testing.T) {
+	var wrapper ListenerWrapper
+	err := json.Unmarshal([]byte(`{
+		"users": [{"name": "alice", "password": "secret"}],
+		"outbound": {"dialer": "socks5", "address": "127.0.0.1:1080"}
+	}`), &wrapper)
+	if err == nil || !strings.Contains(err.Error(), `field "outbound" is not supported`) {
+		t.Fatalf("json.Unmarshal() error = %v, want unnamed outbound rejection", err)
 	}
 }
 
@@ -202,7 +264,6 @@ func TestCaddyfileAdapterIncludesAnyTLSListenerWrapper(t *testing.T) {
 				connect_timeout 10s
 				max_concurrent 64
 				fallback true
-				allow_private_targets false
 				user alice secret
 			}
 		}

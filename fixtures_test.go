@@ -11,7 +11,6 @@ import (
 	"io"
 	"math/big"
 	"net"
-	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -21,41 +20,30 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	M "github.com/sagernet/sing/common/metadata"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
 )
 
-// testResolvedDestinationAddress is what fixtures expect their dialFunc to
-// receive for a :443 domain destination resolved through resolveTestDomain:
-// destinations are always resolved and policy-checked before dialing through
-// the outbound, even on the allow_private_targets fast path.
-const testResolvedDestinationAddress = "192.0.2.10:443"
-
-func resolveTestDomain(context.Context, string, string) ([]netip.Addr, error) {
-	return []netip.Addr{netip.MustParseAddr("192.0.2.10")}, nil
-}
-
-func newTestWrapper(t *testing.T, users []User, allowPrivateTargets bool) *ListenerWrapper {
+func newTestWrapper(t *testing.T, users []User) *ListenerWrapper {
 	t.Helper()
 
 	wrapper := &ListenerWrapper{
-		Users:               users,
-		ProbeTimeout:        caddy.Duration(250 * time.Millisecond),
-		IdleTimeout:         caddy.Duration(2 * time.Second),
-		ConnectTimeout:      caddy.Duration(time.Second),
-		MaxConcurrent:       8,
-		Fallback:            true,
-		AllowPrivateTargets: allowPrivateTargets,
-		PaddingScheme:       string(padding.DefaultPaddingScheme),
-		logger:              zap.NewNop(),
-		registry:            newSessionRegistry(),
-		outbound:            new(DirectOutbound),
+		Users:            users,
+		ProbeTimeout:     caddy.Duration(250 * time.Millisecond),
+		IdleTimeout:      caddy.Duration(2 * time.Second),
+		ConnectTimeout:   caddy.Duration(time.Second),
+		MaxConcurrent:    8,
+		MaxPendingProbes: 256,
+		Fallback:         true,
+		PaddingScheme:    string(padding.DefaultPaddingScheme),
+		logger:           zap.NewNop(),
+		registry:         newSessionRegistry(),
+		defaultSelection: outboundSelection{outbound: new(DirectOutbound), name: reservedOutboundDirect},
 	}
-	wrapper.detector = NewPasswordHashDetector(wrapper.Users)
+	wrapper.detector = newPasswordHashDetector(wrapper.Users)
 
 	service, err := singanytls.NewService(singanytls.ServiceConfig{
 		PaddingScheme: []byte(wrapper.PaddingScheme),
 		Users:         wrapper.anyTLSUsers(),
-		Handler:       &directTCPHandler{config: wrapper},
+		Handler:       &proxyHandler{config: wrapper},
 		Logger:        zapLogger{base: wrapper.logger},
 	})
 	if err != nil {
@@ -67,8 +55,7 @@ func newTestWrapper(t *testing.T, users []User, allowPrivateTargets bool) *Liste
 }
 
 // newTestAnyTLSClient builds a sing-anytls client whose outgoing connections
-// are enqueued on the given chanListener, mirroring the inline client setup
-// used across the integration tests.
+// are enqueued on the given chanListener.
 func newTestAnyTLSClient(t *testing.T, base *chanListener, password string) *singanytls.Client {
 	t.Helper()
 
@@ -124,23 +111,20 @@ func newTestCertificate(t *testing.T) tls.Certificate {
 	}
 }
 
-func acceptLoop(ctx context.Context, l net.Listener) {
+func acceptLoop(l net.Listener) {
 	for {
 		conn, err := l.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
 			return
 		}
 		_ = conn.Close()
 	}
 }
 
-func waitForLogs(logs *observer.ObservedLogs, message string) bool {
-	return waitForCondition(500*time.Millisecond, func() bool {
-		return logs.FilterMessage(message).Len() > 0
-	})
+func testActiveSessionCount(wrapper *ListenerWrapper) int {
+	wrapper.registry.mu.Lock()
+	defer wrapper.registry.mu.Unlock()
+	return len(wrapper.registry.sessions)
 }
 
 func waitForCondition(timeout time.Duration, fn func() bool) bool {
@@ -164,15 +148,6 @@ type chanListener struct {
 	closed chan struct{}
 }
 
-type testTLSStateConn struct {
-	net.Conn
-	state tls.ConnectionState
-}
-
-func (c testTLSStateConn) ConnectionState() tls.ConnectionState {
-	return c.state
-}
-
 type handshakeReportConn struct {
 	net.Conn
 	successErr   error
@@ -188,31 +163,35 @@ type anyTLSTestDialer struct {
 	client *singanytls.Client
 }
 
+type testOutbound struct {
+	dial func(context.Context, M.Socksaddr) (net.Conn, error)
+	open func(context.Context) (PacketConn, error)
+}
+
+func (o *testOutbound) HandleSession(_ context.Context, session *OutboundSession) error {
+	return session.ServeLocal(o)
+}
+
+func (o *testOutbound) DialContext(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	if o.dial == nil {
+		return nil, errors.New("TCP outbound not configured for test")
+	}
+	return o.dial(ctx, destination)
+}
+
+func (o *testOutbound) OpenPacket(ctx context.Context) (PacketConn, error) {
+	if o.open == nil {
+		return nil, errors.New("UDP outbound not configured for test")
+	}
+	return o.open(ctx)
+}
+
 func (d anyTLSTestDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	return d.client.CreateProxy(ctx, destination)
 }
 
 func (d anyTLSTestDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	return nil, errors.New("not implemented in tests")
-}
-
-type stateCheckingListener struct {
-	net.Listener
-	seenCh chan net.Conn
-	errCh  chan error
-}
-
-func (l *stateCheckingListener) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	if _, ok := conn.(interface{ ConnectionState() tls.ConnectionState }); !ok {
-		l.errCh <- errors.New("missing ConnectionState")
-	} else {
-		l.seenCh <- conn
-	}
-	return conn, nil
 }
 
 func newChanListener() *chanListener {
@@ -311,6 +290,22 @@ type packetConn struct {
 	recvCh    chan packetPayload
 	closed    chan struct{}
 	once      sync.Once
+}
+
+// packetConnAdapter preserves domain destinations in tests. It models the
+// domain-aware PacketConn contract without invoking the host resolver.
+type packetConnAdapter struct {
+	net.PacketConn
+}
+
+func (c *packetConnAdapter) ReadPacket(p []byte) (int, M.Socksaddr, error) {
+	n, source, err := c.ReadFrom(p)
+	return n, M.SocksaddrFromNet(source), err
+}
+
+func (c *packetConnAdapter) WritePacket(p []byte, destination M.Socksaddr) error {
+	_, err := c.WriteTo(p, destination)
+	return err
 }
 
 func newPacketPipe() (*packetConn, *packetConn) {
